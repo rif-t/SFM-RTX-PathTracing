@@ -25,7 +25,7 @@ foreach ($file in $files) {
   Copy-Item -LiteralPath $file.source -Destination (Join-Path $Output ('bin\' + $file.name))
 }
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
-foreach ($name in @('install.ps1', 'install.cmd', 'LICENSE.md', 'licenses')) {
+foreach ($name in @('install.ps1', 'install.cmd', 'INSTALL.txt', 'LICENSE.md', 'licenses')) {
   Copy-Item -LiteralPath (Join-Path $root $name) -Destination $Output -Recurse
 }
 Write-Output "Local package: $Output"

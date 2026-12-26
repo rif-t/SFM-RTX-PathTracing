@@ -1,0 +1,15 @@
+SFM-RTX installation
+
+1. Close Source Filmmaker.
+2. Extract the complete package to a folder.
+3. Run install.cmd. The installer detects SFM through Steam.
+4. Keep the backup folder printed by the installer.
+
+For a custom SFM location, open PowerShell in this folder and run
+  .\install.ps1 -Game "X:\SteamLibrary\steamapps\common\SourceFilmmaker\game"
+
+To restore a backup, close SFM and run
+  .\install.ps1 -Game "X:\path\to\game" -Rollback "X:\path\to\backup"
+
+Keep SFM visible while exporting. The renderer needs an active window to capture
+new frames. See README.md in the source repository for build and license details.
