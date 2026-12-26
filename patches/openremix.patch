@@ -1,0 +1,175 @@
+diff --git a/src/native/pathtrace/gpu.h b/src/native/pathtrace/gpu.h
+index e718fc50..ccb5abc2 100644
+--- a/src/native/pathtrace/gpu.h
++++ b/src/native/pathtrace/gpu.h
+@@ -1494,6 +1494,8 @@ namespace remix {
+     bool prewarmingLighting = false; // createLightingPipelines only queues, in the background
+     std::vector<LightingRequest> deferredLighting;
+     trace::SceneSignature lastScene;
++    uint64_t accumulationEpoch = 0;
++    double captureSeconds = 0;
+     uint64_t sequence = 0;
+     float previousDirectClamp = 0, previousIndirectClamp = 0;
+     bool previousFireflyFilter = false, previousRelativeClamps = false;
+diff --git a/src/native/pathtrace/options.h b/src/native/pathtrace/options.h
+index a51cf612..7ea61f9a 100644
+--- a/src/native/pathtrace/options.h
++++ b/src/native/pathtrace/options.h
+@@ -626,6 +626,7 @@ namespace remix {
+     // ~1.5 ms faster on df_range, but coarse far cells read too dark.
+     bool sharcFootprintTest = true;
+     uint64_t sharcReset = 0; // Runtime action sequence; excluded from profiles.
++    uint64_t accumulationEpoch = 0;
+     bool overrideLight = false;
+     float lightDirection[3] = {-0.4f, -0.8f, -0.3f};
+     float lightColor[3] = {1, 1, 1};
+diff --git a/src/native/pathtrace/rendering.cpp b/src/native/pathtrace/rendering.cpp
+index ffa7afcd..5fe2dc49 100644
+--- a/src/native/pathtrace/rendering.cpp
++++ b/src/native/pathtrace/rendering.cpp
+@@ -97,6 +97,15 @@ namespace remix {
+     }
+     complete(command);
+     configureProfile(options);
++    if (accumulationEpoch != options.accumulationEpoch) {
++      accumulationEpoch = options.accumulationEpoch;
++      captureSeconds = prepared.seconds;
++      history.clear();
++      stats.accumulationCount = 0;
++    }
++    // Capture replays a held host scene. Freeze animation time across its samples.
++    if (options.accumulationEpoch)
++      prepared.seconds = captureSeconds;
+     if (options.localDirectClamp != previousDirectClamp || options.indirectClamp != previousIndirectClamp ||
+         options.localFireflyFilter != previousFireflyFilter || options.relativeClamps != previousRelativeClamps) {
+       history.clear();
+@@ -1093,7 +1102,10 @@ namespace remix {
+       return;
+     if (sceneChanged) {
+       ++stats.sceneGeneration;
+-      stats.accumulationCount = 0;
++      // A capture epoch explicitly marks a held scene, whose replay can differ
++      // in transient resource identities. New captures reset the count above.
++      if (!options.accumulationEpoch)
++        stats.accumulationCount = 0;
+     }
+     // Optical values are already in the material signature. The per-slot
+     // upload address is independent of the scene and can rotate every frame.
+@@ -1283,7 +1295,7 @@ namespace remix {
+                          1000.f)
+             : 16.6667f;
+     temporalFrame.timing[1] = options.validation;
+-    temporalFrame.timing[2] = sceneChanged;
++    temporalFrame.timing[2] = sceneChanged && !options.accumulationEpoch;
+     temporalFrame.timing[3] = float(debugView);
+     for (int i = 0; i < 3; ++i) {
+       temporalFrame.sun[i] = -frame.direction[i];
+diff --git a/src/native/runtime/configuration.cpp b/src/native/runtime/configuration.cpp
+index 7991770a..1ca4862f 100644
+--- a/src/native/runtime/configuration.cpp
++++ b/src/native/runtime/configuration.cpp
+@@ -72,6 +72,15 @@ namespace remix {
+   }
+ 
+   remixapi_ErrorCode RemixNativeRuntime::configureTracing(const char *key, const char *value) {
++    // Capture mode is transient and never written to the user's profile.
++    if (!std::strcmp(key, "capture")) {
++      if (std::strcmp(value, "0") && std::strcmp(value, "1"))
++        return REMIXAPI_ERROR_CODE_INVALID_ARGUMENTS;
++      m_captureAccumulation = value[0] == '1';
++      if (m_captureAccumulation)
++        ++m_accumulationEpoch;
++      return REMIXAPI_ERROR_CODE_SUCCESS;
++    }
+     if (!std::strcmp(key, "sharcReset")) {
+       unsigned number = 0;
+       const auto end = value + std::strlen(value);
+@@ -419,6 +428,8 @@ namespace remix {
+     }
+     m_traceOptions = normalized(m_appliedSettings.trace);
+     m_traceOptions.sharcReset = m_sharcReset;
++    m_traceOptions.accumulationEpoch = m_captureAccumulation ? m_accumulationEpoch : 0;
++    m_traceOptions.accumulate |= m_captureAccumulation;
+     preparePostProcessing();
+     std::copy(m_appliedSettings.clearColor.begin(), m_appliedSettings.clearColor.end(), m_clearColor);
+     m_loading = (m_preparation && needsNgx) ||
+diff --git a/src/native/runtime/presentation.cpp b/src/native/runtime/presentation.cpp
+index e26410ec..13070f7d 100644
+--- a/src/native/runtime/presentation.cpp
++++ b/src/native/runtime/presentation.cpp
+@@ -805,6 +805,7 @@ namespace remix {
+         return;
+       }
+       latencyMarker(VK_LATENCY_MARKER_RENDERSUBMIT_END_NV, m_latencyRenderFrame);
++      m_snapshotReady = m_snapshotRecorded;
+       queueLock.unlock();
+       m_screenshot.submitted(m_frames[m_frameIndex].fence);
+       if (m_pathTracer && !m_loading)
+@@ -1060,6 +1061,7 @@ namespace remix {
+         return fail(result);
+       }
+       latencyMarker(VK_LATENCY_MARKER_RENDERSUBMIT_END_NV, m_latencyRenderFrame);
++      m_snapshotReady = m_snapshotRecorded;
+       queueLock.unlock();
+       m_screenshot.submitted(m_frames[m_frameIndex].fence);
+       if (m_pathTracer && !m_loading)
+@@ -1498,6 +1500,7 @@ namespace remix {
+ 
+   remixapi_ErrorCode RemixNativeRuntime::recordFrame(uint32_t imageIndex, scene::TraceFrame *traceScene,
+                                                      const GeneratedImages &generated) {
++    m_snapshotRecorded = false;
+     auto buffer = m_commandBuffers[m_frameIndex];
+     VkResult result = vkResetCommandBuffer(buffer, 0);
+     if (result != VK_SUCCESS) {
+@@ -1876,6 +1879,7 @@ namespace remix {
+       gpu::GpuScope scope(buffer, "Last-frame snapshot capture", m_swapchainExtent);
+       vkCmdEndRenderPass(buffer);
+       m_lastFrame->capture(buffer, target, layout);
++      m_snapshotRecorded = true;
+       pass.renderPass = m_overlayPass;
+       vkCmdBeginRenderPass(buffer, &pass, VK_SUBPASS_CONTENTS_INLINE);
+     }
+@@ -1959,7 +1963,8 @@ namespace remix {
+       waitRenderThread();
+     if (m_failed)
+       return REMIXAPI_ERROR_CODE_GENERAL_FAILURE;
+-    if (!m_lastFrame)
++    // Loading frames may restore an older image for display. Never export it.
++    if (!m_snapshotReady || !m_lastFrame)
+       return REMIXAPI_ERROR_CODE_FEATURE_UNAVAILABLE;
+     std::vector<uint8_t> texels;
+     {
+diff --git a/src/native/runtime/runtime.cpp b/src/native/runtime/runtime.cpp
+index 9bd671c4..bffb991f 100644
+--- a/src/native/runtime/runtime.cpp
++++ b/src/native/runtime/runtime.cpp
+@@ -304,6 +304,7 @@ namespace remix {
+       m_xr->destroy();
+     m_xr.reset();
+     m_lastFrame.reset();
++    m_snapshotRecorded = m_snapshotReady = false;
+     m_snapshotSupported = m_snapshotAllocationFailed = false;
+     m_screenshot.reset(m_device);
+     shutdownUi();
+diff --git a/src/native/runtime/runtime.h b/src/native/runtime/runtime.h
+index 085b80bf..3a52995d 100644
+--- a/src/native/runtime/runtime.h
++++ b/src/native/runtime/runtime.h
+@@ -614,7 +614,8 @@ namespace remix {
+     config::Profiles m_profiles;
+     config::Settings m_appliedSettings;
+     ui::ProfileUi m_profileUi;
+-    uint64_t m_sharcReset = 0;
++    uint64_t m_sharcReset = 0, m_accumulationEpoch = 0;
++    bool m_captureAccumulation = false;
+     uint32_t m_targetBackend = 0;
+     bool m_backendFailed = false;
+     uint32_t m_backend = 0, m_requestedBackend = 0, m_instanceApiVersion = VK_API_VERSION_1_1;
+@@ -644,6 +645,7 @@ namespace remix {
+     void drawPathInspector();
+     bool m_screenshotSupported = false;
+     std::shared_ptr<FrameSnapshot> m_lastFrame;
++    bool m_snapshotRecorded = false, m_snapshotReady = false;
+     HostPasses m_hostPasses; // remixapi_HostPassEXT replay; needs the snapshot's swapchain usage
+     // Particles: render-owned, except the frame Present publishes (render thread idle).
+     std::unique_ptr<particles::Renderer> m_particles;

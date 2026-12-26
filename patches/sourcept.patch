@@ -1,0 +1,503 @@
+diff --git a/bridge/remix_bridge.def b/bridge/remix_bridge.def
+index eb4cc7a..38d27b7 100644
+--- a/bridge/remix_bridge.def
++++ b/bridge/remix_bridge.def
+@@ -20,7 +20,11 @@ EXPORTS
+   remixapi_GetGameValue
+   remixapi_GetHostPassStatisticsEXT
+   remixapi_GetHostPassesEnabledEXT
++  remixapi_GetPreparationStatisticsEXT
++  remixapi_GetBackendCapabilitiesEXT
++  remixapi_GetTracingStatisticsEXT
+   remixapi_GetPresentationCount
++  remixapi_ReadPresentedImageEXT
+   remixapi_GetUIState
+   remixapi_GetUSDModsDiagnosticEXT
+   remixapi_GetWindowMetrics
+diff --git a/bridge/src/client/api.cpp b/bridge/src/client/api.cpp
+index ccdebfb..0c72625 100644
+--- a/bridge/src/client/api.cpp
++++ b/bridge/src/client/api.cpp
+@@ -737,6 +737,31 @@ REMIXAPI remixapi_ErrorCode REMIXAPI_CALL remixapi_GetPresentationCount(uint64_t
+   return call(begin(Op::GetPresentationCount), out, sizeof(*out));
+ }
+ 
++// The presented frame as tightly or loosely pitched BGRA, fetched in chunks
++// that fit the reply area.
++REMIXAPI remixapi_ErrorCode REMIXAPI_CALL remixapi_ReadPresentedImageEXT(remixapi_PresentedImageEXT *image) {
++  if (!image || !image->pixels || !image->width || !image->height || image->width > 8192 || image->height > 8192 ||
++      image->rowPitch < image->width * 4)
++    return REMIXAPI_ERROR_CODE_INVALID_ARGUMENTS;
++  GUARD();
++  const uint32_t row = image->width * 4, total = row * image->height;
++  std::vector<uint8_t> packed(total);
++  for (uint32_t offset = 0; offset < total;) {
++    Encoder &e = begin(Op::ReadPresentedImage, sizeof(proto::ArgsReadImage));
++    e.setArgs(proto::ArgsReadImage{image->width, image->height, offset, 0});
++    uint32_t copied = 0;
++    const auto r = call(e, packed.data() + offset, total - offset, &copied);
++    if (r != REMIXAPI_ERROR_CODE_SUCCESS)
++      return r;
++    if (!copied)
++      return REMIXAPI_ERROR_CODE_GENERAL_FAILURE;
++    offset += copied;
++  }
++  for (uint32_t y = 0; y < image->height; ++y)
++    std::memcpy(static_cast<uint8_t *>(image->pixels) + size_t(y) * image->rowPitch, packed.data() + size_t(y) * row, row);
++  return REMIXAPI_ERROR_CODE_SUCCESS;
++}
++
+ static remixapi_ErrorCode getStatistics(proto::StatKind kind, void *out, uint32_t size) {
+   if (!out)
+     return REMIXAPI_ERROR_CODE_INVALID_ARGUMENTS;
+@@ -755,6 +780,7 @@ static remixapi_ErrorCode getStatistics(proto::StatKind kind, void *out, uint32_
+   REMIXAPI remixapi_ErrorCode REMIXAPI_CALL remixapi_##fn(type *out) {                                         \
+     return getStatistics(proto::StatKind::kind, out, sizeof(type));                                            \
+   }
++STAT_GETTER(GetPreparationStatisticsEXT, remixapi_PreparationStatisticsEXT, Preparation)
+ STAT_GETTER(GetBackendCapabilitiesEXT, remixapi_BackendCapabilitiesEXT, BackendCapabilities)
+ STAT_GETTER(GetLocalLightStatisticsEXT, remixapi_LocalLightStatisticsEXT, LocalLight)
+ STAT_GETTER(GetLocalLightGuidingStatisticsEXT, remixapi_LocalLightGuidingStatisticsEXT, LocalLightGuiding)
+@@ -776,6 +802,7 @@ STAT_GETTER(GetLocalLightSetStatisticsEXT, remixapi_LocalLightSetStatisticsEXT,
+   static_assert(kStructs[S_##type].size32 == kStructs[S_##type].size64 && sizeof(remixapi_##type) ==          \
+                     kStructs[S_##type].size32,                                                                 \
+                 #type " differs between the ABIs")
++SAME_LAYOUT(PreparationStatisticsEXT);
+ SAME_LAYOUT(BackendCapabilitiesEXT);
+ SAME_LAYOUT(LocalLightStatisticsEXT);
+ SAME_LAYOUT(LocalLightGuidingStatisticsEXT);
+diff --git a/bridge/src/common/protocol.h b/bridge/src/common/protocol.h
+index 8b2757c..1cd241c 100644
+--- a/bridge/src/common/protocol.h
++++ b/bridge/src/common/protocol.h
+@@ -18,9 +18,9 @@
+ namespace bridge::proto {
+ 
+ inline constexpr uint32_t kMagic = 0x5242524f; // "ORBR"
+-inline constexpr uint32_t kVersion = 3; // 2: scene instances, host passes, texture updates; 3: XR (common/xr.h)
++inline constexpr uint32_t kVersion = 4; // 4: larger reply area for GPU image readback
+ inline constexpr uint32_t kHeaderSize = 4096;
+-inline constexpr uint32_t kReplySize = 64 * 1024;
++inline constexpr uint32_t kReplySize = 8 * 1024 * 1024;
+ inline constexpr uint32_t kDefaultRingSize = 64u * 1024u * 1024u;
+ inline constexpr uint32_t kRecordAlign = 16;
+ 
+@@ -190,6 +190,7 @@ enum class Op : uint32_t {
+   XrUiLayer, // xr::UiLayerArgs
+   // remix_bake_ext.h remixapi_SetBakeSceneEXT (synchronous): ArgsBakeScene.
+   SetBakeScene,
++  ReadPresentedImage, // ArgsReadImage: one reply-sized chunk per call
+   Count,
+ };
+ 
+@@ -210,6 +211,7 @@ enum class StatKind : uint32_t {
+   Texture,
+   CameraCulling,
+   LocalLightSet,
++  Preparation,
+   Count,
+ };
+ 
+@@ -275,6 +277,8 @@ struct ArgsSceneAdd { uint64_t ids; uint64_t infos; uint32_t count, pad; };
+ struct ArgsHostImage { uint64_t target; uint64_t pixels; uint64_t bytes; uint32_t width, height, depth, format; };
+ struct ArgsInput { uint32_t type, code, down, pad; int32_t x, y; float wheel, pad2; };
+ 
++struct ArgsReadImage { uint32_t width, height, offset, pad; };
++
+ inline constexpr uint32_t alignUp(uint32_t v, uint32_t a) { return (v + a - 1) & ~(a - 1); }
+ 
+ inline const char *opName(Op op) {
+@@ -294,7 +298,7 @@ inline const char *opName(Op op) {
+       "AddSceneInstances", "SetSceneInstance", "ChangeSceneInstances", "RemoveSceneInstances",
+       "DrawSceneInstances", "RegisterHostShader", "DestroyHostShader", "SubmitHostPasses", "UpdateHostTarget",
+       "UpdateHostVolume", "ConfigureUSDMods", "GetUSDModsDiagnostic", "InjectInput",
+-      "SetVisibilityPartition", "StoreBatch", "ReplayBatch", "DeleteBatch", "UiCommands", "UiTitle", "XrStart", "XrFrame", "XrHaptic", "XrUiLayer", "SetBakeScene"};
++      "SetVisibilityPartition", "StoreBatch", "ReplayBatch", "DeleteBatch", "UiCommands", "UiTitle", "XrStart", "XrFrame", "XrHaptic", "XrUiLayer", "SetBakeScene", "ReadPresentedImage"};
+   static_assert(sizeof(names) / sizeof(names[0]) == static_cast<size_t>(Op::Count));
+   return static_cast<uint32_t>(op) < static_cast<uint32_t>(Op::Count) ? names[static_cast<uint32_t>(op)]
+                                                                       : "?";
+diff --git a/bridge/src/host/input.cpp b/bridge/src/host/input.cpp
+index 032f1b1..57feb2f 100644
+--- a/bridge/src/host/input.cpp
++++ b/bridge/src/host/input.cpp
+@@ -13,9 +13,12 @@
+ namespace bridge {
+ namespace {
+ 
+-// The runtime's SDL3.dll, loaded by remix.dll into this process.
++// SDL is loaded by remix.dll into this process.
+ template <class Fn> Fn sdl(const char *name) {
+-  static HMODULE module = GetModuleHandleW(L"SDL3.dll");
++  static HMODULE module = [] {
++    HMODULE sdl = GetModuleHandleW(L"SDL3_shared.dll");
++    return sdl ? sdl : GetModuleHandleW(L"SDL3.dll");
++  }();
+   return module ? reinterpret_cast<Fn>(reinterpret_cast<void *>(GetProcAddress(module, name))) : nullptr;
+ }
+ 
+diff --git a/bridge/src/host/main.cpp b/bridge/src/host/main.cpp
+index f7fed93..4c9bccc 100644
+--- a/bridge/src/host/main.cpp
++++ b/bridge/src/host/main.cpp
+@@ -149,6 +149,8 @@ private:
+   PFN_remixapi_SetTextInputEnabled m_textInput = nullptr;
+   PFN_remixapi_GetWindowMetrics m_metrics = nullptr;
+   PFN_remixapi_GetPresentationCount m_presentations = nullptr;
++  PFN_remixapi_ReadPresentedImageEXT m_readImage = nullptr;
++  std::vector<uint8_t> m_image;
+   PFN_remixapi_SetConfigDefaultEXT m_configDefault = nullptr;
+   PFN_remixapi_UpdateTextureEXT m_updateTexture = nullptr;
+   PFN_remixapi_UpdateUITextureRegionEXT m_updateUIRegion = nullptr;
+@@ -208,7 +210,8 @@ bool Host::loadRuntime() {
+   }
+   // The runtime reports failure causes (Vulkan errors, device loss) through
+   // SDL's log, whose default output has no console here: copy it to our log.
+-  if (HMODULE sdl = GetModuleHandleW(L"SDL3.dll")) {
++  if (HMODULE sdl = GetModuleHandleW(L"SDL3_shared.dll") ? GetModuleHandleW(L"SDL3_shared.dll")
++                                                        : GetModuleHandleW(L"SDL3.dll")) {
+     using LogFn = void (*)(void *, int, int, const char *);
+     using SetLogFn = void (*)(LogFn, void *);
+     if (auto setLog = proc<SetLogFn>(sdl, "SDL_SetLogOutputFunction"))
+@@ -219,6 +222,7 @@ bool Host::loadRuntime() {
+   m_textInput = proc<PFN_remixapi_SetTextInputEnabled>(m_lib, "remixapi_SetTextInputEnabled");
+   m_metrics = proc<PFN_remixapi_GetWindowMetrics>(m_lib, "remixapi_GetWindowMetrics");
+   m_presentations = proc<PFN_remixapi_GetPresentationCount>(m_lib, "remixapi_GetPresentationCount");
++  m_readImage = proc<PFN_remixapi_ReadPresentedImageEXT>(m_lib, "remixapi_ReadPresentedImageEXT");
+   m_configDefault = proc<decltype(m_configDefault)>(m_lib, "remixapi_SetConfigDefaultEXT");
+   m_updateTexture = proc<decltype(m_updateTexture)>(m_lib, "remixapi_UpdateTextureEXT");
+   m_updateUIRegion = proc<decltype(m_updateUIRegion)>(m_lib, "remixapi_UpdateUITextureRegionEXT");
+@@ -258,7 +262,8 @@ bool Host::loadRuntime() {
+       "remixapi_GetSharcStatisticsEXT", "remixapi_GetTracingStatisticsEXT", "remixapi_GetFramePerformanceEXT",
+       "remixapi_GetFrameBreakdownEXT", "remixapi_GetGpuPassTimingsEXT", "remixapi_GetDenoisingCapabilitiesEXT",
+       "remixapi_GetDenoisingStatisticsEXT", "remixapi_GetTextureStatisticsEXT",
+-      "remixapi_GetCameraCullingStatisticsEXT", "remixapi_GetLocalLightSetStatisticsEXT"};
++      "remixapi_GetCameraCullingStatisticsEXT", "remixapi_GetLocalLightSetStatisticsEXT",
++      "remixapi_GetPreparationStatisticsEXT"};
+   static_assert(sizeof(statNames) / sizeof(statNames[0]) == static_cast<size_t>(StatKind::Count));
+   for (size_t i = 0; i < static_cast<size_t>(StatKind::Count); ++i)
+     m_stats[i] = proc<StatFn>(m_lib, statNames[i]);
+@@ -932,6 +937,30 @@ void Host::execute(const Record *rec, uint32_t size) {
+     reply(seq, r, &m, sizeof(m));
+     return;
+   }
++  case Op::ReadPresentedImage: {
++    const auto &a = A((ArgsReadImage *)nullptr);
++    const uint64_t total = uint64_t(a.width) * a.height * 4;
++    r = m_readImage ? REMIXAPI_ERROR_CODE_SUCCESS : REMIXAPI_ERROR_CODE_FEATURE_UNAVAILABLE;
++    if (!total || total > 8192ull * 8192 * 4 || a.offset >= total)
++      r = REMIXAPI_ERROR_CODE_INVALID_ARGUMENTS;
++    if (r == REMIXAPI_ERROR_CODE_SUCCESS && a.offset == 0) {
++      m_image.assign(size_t(total), 0);
++      remixapi_PresentedImageEXT image = {};
++      image.width = a.width;
++      image.height = a.height;
++      image.rowPitch = a.width * 4;
++      image.pixels = m_image.data();
++      r = m_readImage(&image);
++    }
++    if (r != REMIXAPI_ERROR_CODE_SUCCESS || m_image.size() != total) {
++      reply(seq, r != REMIXAPI_ERROR_CODE_SUCCESS ? r : REMIXAPI_ERROR_CODE_GENERAL_FAILURE);
++      return;
++    }
++    const uint32_t room = kReplySize - static_cast<uint32_t>(sizeof(Reply));
++    const uint32_t left = static_cast<uint32_t>(total) - a.offset;
++    reply(seq, r, m_image.data() + a.offset, left < room ? left : room);
++    return;
++  }
+   case Op::GetPresentationCount: {
+     uint64_t count = 0;
+     r = m_presentations ? m_presentations(&count) : REMIXAPI_ERROR_CODE_FEATURE_UNAVAILABLE;
+diff --git a/src/bsp_world.cpp b/src/bsp_world.cpp
+index 08cd137..bba7aef 100644
+--- a/src/bsp_world.cpp
++++ b/src/bsp_world.cpp
+@@ -5489,10 +5489,15 @@ bool load(const remixapi_Interface &api, const std::string &requestedMap, LoadOp
+     mapName.erase(0, 5);
+   if (mapName.size() > 4 && mapName.compare(mapName.size() - 4, 4, ".bsp") == 0)
+     mapName.resize(mapName.size() - 4);
+-  static const bool enabled = [] {
+-    char v[8] = {};
+-    return !(GetEnvironmentVariableA("OPENREMIX_PROXY_BSP_WORLD", v, sizeof(v)) && v[0] == '0');
+-  }();
++  char worldOverride[8] = {};
++  const bool overridden = GetEnvironmentVariableA("OPENREMIX_PROXY_BSP_WORLD", worldOverride, sizeof(worldOverride)) != 0;
++  bool enabled = !overridden || worldOverride[0] != '0';
++#ifdef PROXY_GAME_SFM
++  // SFM can draw this map's world itself. Keep its BSP import opt-in until
++  // the crash is reproduced with matching symbols.
++  if (!overridden && mapName == "de_stad_sfm_1")
++    enabled = false;
++#endif
+   if (!mapName.empty() && mapName == g_world.map && g_active && options == g_world.options)
+     return true;
+   publishPropIndex(nullptr);
+@@ -5509,6 +5514,11 @@ bool load(const remixapi_Interface &api, const std::string &requestedMap, LoadOp
+     sendPartition(nullptr);
+     return false;
+   }
++  if (!enabled) {
++    g_inactiveReason = "BSP import disabled for this map";
++    sendPartition(nullptr);
++    return false;
++  }
+   loadLap(nullptr);
+   ensureFileSystem();
+   Bsp bsp;
+@@ -5542,10 +5552,6 @@ bool load(const remixapi_Interface &api, const std::string &requestedMap, LoadOp
+   loadLap("file");
+   sendPartition(&bsp);
+   parseDetailMaterial(bsp); // with the BSP world or without it
+-  if (!enabled) {
+-    g_inactiveReason = "off (OPENREMIX_PROXY_BSP_WORLD=0)";
+-    return false;
+-  }
+   if (size_t pak, pakBytes; bsp.span(kPakfile, pak, pakBytes))
+     fs::setPakfile(bsp.file, pak, pakBytes);
+   else
+diff --git a/src/d3d_hooks.cpp b/src/d3d_hooks.cpp
+index 50df0fa..0380335 100644
+--- a/src/d3d_hooks.cpp
++++ b/src/d3d_hooks.cpp
+@@ -3402,6 +3402,52 @@ void noteRead(IDirect3DSurface9 *source) {
+ }
+ } // namespace modelview
+ 
++#ifdef PROXY_GAME_SFM
++// Source Filmmaker's image export reads an engine render target back, which
++// the path tracer never draws: put the runtime's last presented frame there.
++// OPENREMIX_PROXY_SFM_EXPORT=0 turns it off.
++HRESULT sfmFillReadback(IDirect3DSurface9 *destination) {
++  static const bool on = [] {
++    char v[8] = {};
++    return !(GetEnvironmentVariableA("OPENREMIX_PROXY_SFM_EXPORT", v, sizeof(v)) && v[0] == '0');
++  }();
++  D3DSURFACE_DESC desc = {};
++  if (!on || !destination || FAILED(destination->GetDesc(&desc)))
++    return D3D_OK;
++  if ((desc.Format != D3DFMT_A8R8G8B8 && desc.Format != D3DFMT_X8R8G8B8) || desc.Width < 640 || desc.Height < 360)
++    return D3D_OK;
++  static const unsigned frames = [] {
++    char v[8] = {};
++    const int n = GetEnvironmentVariableA("OPENREMIX_PROXY_SFM_EXPORT_FRAMES", v, sizeof(v)) ? atoi(v) : 0;
++    return unsigned(n > 0 && n <= 1024 ? n : 32);
++  }();
++  if (!remix::sfmExportFrame(desc.Width, desc.Height, frames))
++    return E_FAIL;
++  uint64_t presentations = 0;
++  const auto *image = remix::presentedImage(desc.Width, desc.Height, true, &presentations);
++  static unsigned told = 0;
++  if (told < 200) {
++    ++told;
++    diag::stage("SFM export: readback %ux%u, scene %s, path-traced image %s, frame %llu", desc.Width, desc.Height,
++                "ready", image ? "copied" : "UNAVAILABLE", static_cast<unsigned long long>(g_d3dFrame));
++  }
++  if (image && told < 200) {
++    uint64_t hash = 1469598103934665603ull; // FNV-1a: are the frames different?
++    for (uint8_t byte : *image)
++      hash = (hash ^ byte) * 1099511628211ull;
++    diag::stage("SFM export GPU snapshot: image hash %016llx, presentations %llu", static_cast<unsigned long long>(hash),
++                static_cast<unsigned long long>(presentations));
++  }
++  D3DLOCKED_RECT locked = {};
++  if (!image || FAILED(destination->LockRect(&locked, nullptr, 0)))
++    return E_FAIL;
++  for (UINT y = 0; y < desc.Height; ++y)
++    std::memcpy(static_cast<uint8_t *>(locked.pBits) + size_t(y) * locked.Pitch,
++                image->data() + size_t(y) * desc.Width * 4, size_t(desc.Width) * 4);
++  return destination->UnlockRect();
++}
++#endif
++
+ HRESULT STDMETHODCALLTYPE getRenderTargetData(IDirect3DDevice9 *dev, IDirect3DSurface9 *source,
+                                               IDirect3DSurface9 *destination) {
+   if (remix::enabled())
+@@ -3411,7 +3457,12 @@ HRESULT STDMETHODCALLTYPE getRenderTargetData(IDirect3DDevice9 *dev, IDirect3DSu
+     if (source != g_backBuffer)
+       modelview::traceDump("readback");
+   }
+-  return g_getRenderTargetData(dev, source, destination);
++  const HRESULT hr = g_getRenderTargetData(dev, source, destination);
++#ifdef PROXY_GAME_SFM
++  if (SUCCEEDED(hr) && remix::enabled() && source != g_backBuffer)
++    return sfmFillReadback(destination);
++#endif
++  return hr;
+ }
+ 
+ void wantTargetContents(const void *texture, bool chained) {
+diff --git a/src/remix_output.cpp b/src/remix_output.cpp
+index 9303f8c..c1bdffa 100644
+--- a/src/remix_output.cpp
++++ b/src/remix_output.cpp
+@@ -5486,6 +5486,9 @@ void onCreateDevice(HWND gameWindow, D3DPRESENT_PARAMETERS *pp) {
+ HWND g_sfmHost = nullptr; // the window the runtime's window is a child of now
+ HWND g_sfmView = nullptr; // the proxy's window the runtime presents into
+ SIZE g_sfmHostSize = {0, 0};
++SIZE g_sfmExportSize = {0, 0};
++bool g_sfmExportActive = false;
++ULONGLONG g_sfmExportUntil = 0;
+ LRESULT CALLBACK sfmViewProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
+   if (message == WM_NCHITTEST)
+     return HTTRANSPARENT;
+@@ -10345,6 +10348,12 @@ bool sfmShowIn(HWND target, HWND device) {
+     diag::stage("Source Filmmaker: the runtime's view window %p is now in %p ('%s', client %ldx%ld)",
+                 static_cast<void *>(g_sfmView), static_cast<void *>(target), title, client.right, client.bottom);
+   }
++  // Keep the swapchain at export resolution between image-sequence frames.
++  // SFM's viewport often has a different aspect ratio.
++  if (g_sfmExportActive || GetTickCount64() < g_sfmExportUntil) {
++    client.right = g_sfmExportSize.cx;
++    client.bottom = g_sfmExportSize.cy;
++  }
+   if (client.right != g_sfmHostSize.cx || client.bottom != g_sfmHostSize.cy) {
+     // Through another size first: the runtime's window layer (SDL) learns the
+     // size from the change, and saw none when the size was the one it was
+@@ -10399,6 +10408,91 @@ void onTick() {
+   onPresent();
+   sfm_hold::tick = false;
+ }
++bool sfmExportFrame(uint32_t width, uint32_t height, unsigned samples) {
++  if (!g_ready || !samples)
++    return false;
++  auto module = game::runtimeModule();
++  auto prep = reinterpret_cast<PFN_remixapi_GetPreparationStatisticsEXT>(
++      GetProcAddress(module, "remixapi_GetPreparationStatisticsEXT"));
++  auto backend = reinterpret_cast<PFN_remixapi_GetBackendCapabilitiesEXT>(
++      GetProcAddress(module, "remixapi_GetBackendCapabilitiesEXT"));
++  auto tracing = reinterpret_cast<PFN_remixapi_GetTracingStatisticsEXT>(
++      GetProcAddress(module, "remixapi_GetTracingStatisticsEXT"));
++  if (!prep || !backend || !tracing)
++    return false;
++  if (g_api.SetConfigVariable("rtx.native.backend", "pathtrace") != REMIXAPI_ERROR_CODE_SUCCESS ||
++      g_api.SetConfigVariable("rtx.native.pathtrace.capture", "1") != REMIXAPI_ERROR_CODE_SUCCESS)
++    return false;
++  g_sfmExportSize = {LONG(width), LONG(height)};
++  g_sfmExportActive = true;
++  struct EndCapture {
++    ~EndCapture() {
++      g_api.SetConfigVariable("rtx.native.pathtrace.capture", "0");
++      g_sfmExportActive = false;
++      // The next frame may take time to reach the readback hook.
++      g_sfmExportUntil = GetTickCount64() + 30000;
++    }
++  } endCapture;
++  if (g_sfmView && (g_sfmHostSize.cx != LONG(width) || g_sfmHostSize.cy != LONG(height))) {
++    SetWindowPos(g_sfmView, HWND_TOP, 0, 0, int(width), int(height), SWP_NOACTIVATE | SWP_SHOWWINDOW);
++    g_sfmHostSize = {LONG(width), LONG(height)};
++  }
++  // The editor's viewport and bars must not cover the traced image.
++  g_uiVertices.clear();
++  g_uiIndices.clear();
++  g_uiCommands.clear();
++  g_uiCommandMasks.clear();
++  const ULONGLONG started = GetTickCount64();
++  ULONGLONG readyDeadline = 0, nextReport = started;
++  onPresent();
++  // Ensure the new capture epoch has reached the renderer before reading its stats.
++  if (sfm_hold::valid)
++    onTick();
++  do {
++    // A minimized swapchain cannot produce a new snapshot.
++    if (g_sfmView && IsIconic(GetAncestor(g_sfmView, GA_ROOT))) {
++      diag::stage("SFM export: window minimized; cannot capture a new frame");
++      return false;
++    }
++    remixapi_PreparationStatisticsEXT preparation = {};
++    remixapi_BackendCapabilitiesEXT capabilities = {};
++    remixapi_TracingStatisticsEXT trace = {};
++    preparation.structSize = sizeof(preparation);
++    capabilities.structSize = sizeof(capabilities);
++    trace.structSize = sizeof(trace);
++    if (prep(&preparation) != REMIXAPI_ERROR_CODE_SUCCESS ||
++        backend(&capabilities) != REMIXAPI_ERROR_CODE_SUCCESS ||
++        tracing(&trace) != REMIXAPI_ERROR_CODE_SUCCESS || preparation.failed) {
++      diag::stage("SFM export: renderer preparation failed: %s", preparation.failureReason);
++      return false;
++    }
++    const ULONGLONG now = GetTickCount64();
++    if (now >= nextReport) {
++      diag::stage("SFM export wait: scene=%u pending=%u loading=%u backend=%u/%u accumulation=%u count=%llu spp=%u",
++                  unsigned(sfm_hold::valid), preparation.pending, preparation.loading,
++                  capabilities.activeBackend, capabilities.requestedBackend, trace.accumulationEnabled,
++                  static_cast<unsigned long long>(trace.accumulationCount), trace.samplesPerPixel);
++      nextReport = now + 5000;
++    }
++    if (!preparation.pending && !preparation.loading && !readyDeadline)
++      readyDeadline = now + 120000;
++    if (sfm_hold::valid && !preparation.pending && !preparation.loading &&
++        capabilities.activeBackend == REMIXAPI_RENDER_BACKEND_PATHTRACE_EXT &&
++        capabilities.requestedBackend == REMIXAPI_RENDER_BACKEND_PATHTRACE_EXT &&
++        trace.accumulationEnabled && trace.samplesPerPixel &&
++        trace.accumulationCount >= (samples + trace.samplesPerPixel - 1) / trace.samplesPerPixel) {
++      diag::stage("SFM export: path tracing ready, %llu frames at %u samples per pixel",
++                  static_cast<unsigned long long>(trace.accumulationCount), trace.samplesPerPixel);
++      return true;
++    }
++    if (preparation.pending || preparation.loading ||
++        capabilities.activeBackend != REMIXAPI_RENDER_BACKEND_PATHTRACE_EXT)
++      Sleep(20);
++    onTick();
++  } while (GetTickCount64() < (readyDeadline ? readyDeadline : started + 600000));
++  diag::stage("SFM export: timed out waiting for path tracing");
++  return false;
++}
+ #endif
+ 
+ void updateBackendForScene(bool has3d) {
+@@ -11968,7 +12062,11 @@ void onPresent() {
+   logWindowState(presents);
+   logRendererState(presents, g_instances.size());
+   sendSceneFog();
++#ifdef PROXY_GAME_SFM
++  updateBackendForScene(main != nullptr || sfm_hold::valid);
++#else
+   updateBackendForScene(main != nullptr);
++#endif
+   hostpass::submit(g_dumpFlat);
+   remixapi_ErrorCode presentResult;
+   {
+@@ -14620,7 +14718,7 @@ extern "C" __declspec(dllexport) int __cdecl openremix_set_legacy_variable(const
+ }
+ 
+ namespace proxy::remix {
+-const std::vector<uint8_t> *presentedImage(uint32_t width, uint32_t height) {
++const std::vector<uint8_t> *presentedImage(uint32_t width, uint32_t height, bool reread, uint64_t *counted) {
+   static const auto read = reinterpret_cast<PFN_remixapi_ReadPresentedImageEXT>(
+       GetProcAddress(game::runtimeModule(), "remixapi_ReadPresentedImageEXT"));
+   static const auto count = reinterpret_cast<PFN_remixapi_GetPresentationCount>(
+@@ -14637,6 +14735,10 @@ const std::vector<uint8_t> *presentedImage(uint32_t width, uint32_t height) {
+   uint64_t presented = ~0ull;
+   if (!count || count(&presented) != REMIXAPI_ERROR_CODE_SUCCESS)
+     presented = ~0ull; // unknown: read every time
++  if (counted)
++    *counted = presented;
++  if (reread)
++    cache.presented = ~0ull;
+   if (presented != ~0ull && presented == cache.presented && width == cache.width && height == cache.height)
+     return &cache.pixels;
+   cache.pixels.resize(size_t(width) * height * 4);
+diff --git a/src/remix_output.h b/src/remix_output.h
+index cafe366..4b20d4e 100644
+--- a/src/remix_output.h
++++ b/src/remix_output.h
+@@ -137,7 +137,8 @@ bool texturePixels(const void *texture, uint32_t &width, uint32_t &height, uint3
+ // width x height: what the back buffer would hold, for the engine's
+ // screenshots. Read back once per presented frame and size. Null: the
+ // runtime cannot provide it.
+-const std::vector<uint8_t> *presentedImage(uint32_t width, uint32_t height);
++const std::vector<uint8_t> *presentedImage(uint32_t width, uint32_t height, bool reread = false,
++                                           uint64_t *count = nullptr);
+ 
+ // Called from IDirect3D9::CreateDevice. May redirect presentation to a hidden
+ // window; `gameWindow` receives Remix's output.
+@@ -212,6 +213,10 @@ bool drawOfWorldOrStaticProp();
+ // vectors, as D3D's). False without the engine's interface.
+ bool currentViewProjection(float out[16]);
+ void onPresent();
++// Source Filmmaker export: submit what was drawn as `frames` runtime frames at
++// width x height, so the presented image read next is of this film frame.
++// True when a new scene had been drawn (false: the held one was shown again).
++bool sfmExportFrame(uint32_t width, uint32_t height, unsigned frames);
+ #ifdef PROXY_GAME_SFM
+ void discardFrame(); // drops what was drawn since the last Present
+ void onTick();       // drops it and presents the held frame again
